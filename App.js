@@ -9,32 +9,43 @@ import LoginScreen from "./screens/LoginScreen";
 import MainTabs from "./screens/MainTabs";
 import AnimatedSplash from "./screens/SplashScreen";
 
+// New role-based screens
+import StaffTabs from "./screens/staff/StaffTabs";
+import StudentTabs from "./screens/student/StudentTabs";
+
 // Theme Context
 import { ThemeProvider, useTheme } from "./screens/ThemeContext";
 
-// ✅ Keep native splash visible until we manually hide it
+// Keep native splash visible until we manually hide it
 SplashScreenExpo.preventAutoHideAsync();
 
 const Stack = createNativeStackNavigator();
 
-// ── Navigation (unchanged) ──────────────────────────────────
+// Navigation with all routes
 function AppNavigator() {
   const { isDark } = useTheme();
 
   return (
     <NavigationContainer theme={isDark ? DarkTheme : DefaultTheme}>
       <Stack.Navigator initialRouteName="Login" screenOptions={{ headerShown: false }}>
-        <Stack.Screen name="Login"     component={LoginScreen} />
-        <Stack.Screen name="MainTabs"  component={MainTabs} />
-        <Stack.Screen name="Admin"     component={AdminScreen} />
+        {/* Auth */}
+        <Stack.Screen name="Login" component={LoginScreen} />
+
+        {/* Legacy routes (kept for backward compatibility) */}
+        <Stack.Screen name="MainTabs" component={MainTabs} />
+        <Stack.Screen name="Admin" component={AdminScreen} />
+
+        {/* New role-based routes */}
+        <Stack.Screen name="StaffTabs" component={StaffTabs} />
+        <Stack.Screen name="StudentTabs" component={StudentTabs} />
       </Stack.Navigator>
     </NavigationContainer>
   );
 }
 
-// ── Root Component ──────────────────────────────────────────
+// Root Component
 export default function App() {
-  const [appReady,   setAppReady]   = useState(false);
+  const [appReady, setAppReady] = useState(false);
   const [splashDone, setSplashDone] = useState(false);
 
   useEffect(() => {
@@ -43,26 +54,21 @@ export default function App() {
 
   const prepareApp = async () => {
     try {
-      // Add any async startup tasks here (fonts, tokens, etc.)
       await new Promise(resolve => setTimeout(resolve, 100));
     } catch (e) {
       console.warn('App prepare error:', e);
     } finally {
       setAppReady(true);
-      // ✅ Hide native splash — our animated one takes over immediately
       await SplashScreenExpo.hideAsync();
     }
   };
 
-  // Wait until app is ready
   if (!appReady) return null;
 
-  // Show animated splash first
   if (!splashDone) {
     return <AnimatedSplash onFinish={() => setSplashDone(true)} />;
   }
 
-  // Main app with theme
   return (
     <ThemeProvider>
       <AppNavigator />
