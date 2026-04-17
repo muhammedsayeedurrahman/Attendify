@@ -20,6 +20,7 @@
     "@react-navigation/native-stack": "^7.6.2",
     "@supabase/supabase-js": "^2.103.0",
     "axios": "^1.13.2",
+    "base64-arraybuffer": "^1.0.2",
     "dayjs": "^1.11.19",
     "expo": "~54.0.23",
     "expo-blur": "~15.0.8",
