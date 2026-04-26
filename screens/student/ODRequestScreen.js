@@ -18,7 +18,11 @@ import {
 } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useTheme } from "../ThemeContext";
-import { supabase } from "../../lib/supabase";
+import {
+  listOdRequestsForStudent,
+  uploadOdProof,
+  updateOdRequest,
+} from "../../lib/data";
 
 export default function ODRequestScreen({ navigation, profile, isActive }) {
   const { isDark } = useTheme();
@@ -39,13 +43,8 @@ export default function ODRequestScreen({ navigation, profile, isActive }) {
   const loadRequests = async () => {
     if (!profile?.id) return;
     try {
-      const { data } = await supabase
-        .from("od_requests")
-        .select("*, sessions:session_id(class_name), staff:staff_id(name)")
-        .eq("student_id", profile.id)
-        .order("created_at", { ascending: false });
-
-      setRequests(data || []);
+      const result = await listOdRequestsForStudent(profile.id);
+      setRequests(result.ok ? result.rows : []);
     } catch (err) {
       console.error("OD requests error:", err);
     } finally {
@@ -78,24 +77,14 @@ export default function ODRequestScreen({ navigation, profile, isActive }) {
     try {
       let proofUrl = null;
 
-      // Upload image to Supabase Storage
+      // Upload image proof
       if (proofImage) {
-        const ext = proofImage.uri.split(".").pop() || "jpg";
-        const fileName = `${profile.id}/${Date.now()}.${ext}`;
-        const response = await fetch(proofImage.uri);
-        const blob = await response.blob();
-
-        const { error: uploadError } = await supabase.storage
-          .from("od-proofs")
-          .upload(fileName, blob, { contentType: `image/${ext}` });
-
-        if (uploadError) throw new Error(uploadError.message);
-
-        const { data: urlData } = supabase.storage
-          .from("od-proofs")
-          .getPublicUrl(fileName);
-
-        proofUrl = urlData?.publicUrl;
+        const upload = await uploadOdProof({
+          studentId: profile.id,
+          imageUri: proofImage.uri,
+        });
+        if (!upload.ok) throw new Error(upload.message);
+        proofUrl = upload.url;
       }
 
       // Update the OD request
@@ -103,12 +92,8 @@ export default function ODRequestScreen({ navigation, profile, isActive }) {
       if (proofUrl) updates.proof_url = proofUrl;
       if (reasonText.trim()) updates.reason = reasonText.trim();
 
-      const { error } = await supabase
-        .from("od_requests")
-        .update(updates)
-        .eq("id", requestId);
-
-      if (error) throw new Error(error.message);
+      const updateResult = await updateOdRequest(requestId, updates);
+      if (!updateResult.ok) throw new Error(updateResult.message);
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert("Submitted", "Your OD proof has been submitted for review.");

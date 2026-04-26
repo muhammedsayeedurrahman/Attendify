@@ -13,7 +13,7 @@ import {
 } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useTheme } from "../ThemeContext";
-import { supabase } from "../../lib/supabase";
+import { listStaffSessionsWithCounts } from "../../lib/data";
 import { logoutUser } from "../../lib/auth";
 
 export default function StaffHomeScreen({ navigation, profile, isActive }) {
@@ -32,40 +32,34 @@ export default function StaffHomeScreen({ navigation, profile, isActive }) {
     if (!profile?.id) return;
     try {
       // Fetch active sessions
-      const { data: active } = await supabase
-        .from("sessions")
-        .select("*, attendance(count)")
-        .eq("staff_id", profile.id)
-        .eq("is_active", true)
-        .order("started_at", { ascending: false });
-
-      setActiveSessions(active || []);
+      const activeResult = await listStaffSessionsWithCounts(profile.id, {
+        activeOnly: true,
+      });
+      const active = activeResult.ok ? activeResult.sessions : [];
+      setActiveSessions(active);
 
       // Fetch recent closed sessions (last 7 days)
       const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const { data: recent } = await supabase
-        .from("sessions")
-        .select("*, attendance(count)")
-        .eq("staff_id", profile.id)
-        .eq("is_active", false)
-        .gte("started_at", weekAgo)
-        .order("started_at", { ascending: false })
-        .limit(10);
-
-      setRecentSessions(recent || []);
+      const recentResult = await listStaffSessionsWithCounts(profile.id, {
+        activeOnly: false,
+        sinceIso: weekAgo,
+        limit: 10,
+      });
+      const recent = recentResult.ok ? recentResult.sessions : [];
+      setRecentSessions(recent);
 
       // Calculate stats
       const today = new Date().toISOString().split("T")[0];
-      const todaySessions = (active || []).filter(
+      const todaySessions = active.filter(
         (s) => s.started_at?.startsWith(today)
-      ).length + (recent || []).filter(
+      ).length + recent.filter(
         (s) => s.started_at?.startsWith(today)
       ).length;
 
       setStats({
         today: todaySessions,
-        week: (recent || []).length + (active || []).length,
-        totalStudents: (active || []).reduce(
+        week: recent.length + active.length,
+        totalStudents: active.reduce(
           (sum, s) => sum + (s.attendance?.[0]?.count || 0), 0
         ),
       });

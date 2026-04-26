@@ -15,7 +15,10 @@ import {
 } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useTheme } from "../ThemeContext";
-import { supabase } from "../../lib/supabase";
+import {
+  listStaffSessionsWithCounts,
+  listAttendanceForSession,
+} from "../../lib/data";
 
 export default function StaffHistoryScreen({ navigation, profile, isActive }) {
   const { isDark } = useTheme();
@@ -33,14 +36,8 @@ export default function StaffHistoryScreen({ navigation, profile, isActive }) {
   const loadSessions = async () => {
     if (!profile?.id) return;
     try {
-      const { data } = await supabase
-        .from("sessions")
-        .select("*, attendance(count)")
-        .eq("staff_id", profile.id)
-        .order("started_at", { ascending: false })
-        .limit(50);
-
-      setSessions(data || []);
+      const result = await listStaffSessionsWithCounts(profile.id, { limit: 50 });
+      setSessions(result.ok ? result.sessions : []);
     } catch (err) {
       console.error("StaffHistory error:", err);
     } finally {
@@ -53,13 +50,8 @@ export default function StaffHistoryScreen({ navigation, profile, isActive }) {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setSelectedSession(session);
 
-    const { data } = await supabase
-      .from("attendance")
-      .select("*, profiles:student_id(name, roll_number)")
-      .eq("session_id", session.id)
-      .order("punch_in_at", { ascending: true });
-
-    setSessionStudents(data || []);
+    const attendance = await listAttendanceForSession(session.id);
+    setSessionStudents(attendance.ok ? attendance.rows : []);
     setModalVisible(true);
   };
 

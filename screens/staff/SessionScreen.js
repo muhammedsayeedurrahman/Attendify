@@ -16,9 +16,16 @@ import {
 } from "react-native";
 import Animated, { FadeIn, FadeInDown } from "react-native-reanimated";
 import { useTheme } from "../ThemeContext";
-import { supabase } from "../../lib/supabase";
+import {
+  loadActiveSessionForStaff,
+  createSession,
+  endSession as endSessionRpc,
+  listAttendanceForSession,
+  subscribeToSessionAttendance,
+} from "../../lib/data";
 import { getLocationWithMockCheck } from "../../lib/geofence";
 import { generateOTPCode, getOTPSecondsRemaining, rotateSessionOTP } from "../../lib/otp";
+import { requireBiometric } from "../../lib/biometric";
 
 const GRACE_OPTIONS = [15, 20, 30];
 
@@ -52,20 +59,15 @@ export default function SessionScreen({ navigation, profile, isActive }) {
     if (otpTimerRef.current) clearInterval(otpTimerRef.current);
     if (otpRotateRef.current) clearInterval(otpRotateRef.current);
     if (realtimeRef.current) {
-      supabase.removeChannel(realtimeRef.current);
+      realtimeRef.current.unsubscribe();
+      realtimeRef.current = null;
     }
   };
 
   const loadActiveSession = async () => {
     if (!profile?.id) return;
-    const { data } = await supabase
-      .from("sessions")
-      .select("*")
-      .eq("staff_id", profile.id)
-      .eq("is_active", true)
-      .order("started_at", { ascending: false })
-      .limit(1)
-      .single();
+    const result = await loadActiveSessionForStaff(profile.id);
+    const data = result.ok ? result.session : null;
 
     if (data) {
       setActiveSession(data);
@@ -81,13 +83,8 @@ export default function SessionScreen({ navigation, profile, isActive }) {
   };
 
   const loadPunchedStudents = async (sessionId) => {
-    const { data } = await supabase
-      .from("attendance")
-      .select("*, profiles:student_id(name, roll_number)")
-      .eq("session_id", sessionId)
-      .order("punch_in_at", { ascending: true });
-
-    setPunchedStudents(data || []);
+    const result = await listAttendanceForSession(sessionId);
+    setPunchedStudents(result.ok ? result.rows : []);
   };
 
   // ── Start Session ──
@@ -101,6 +98,14 @@ export default function SessionScreen({ navigation, profile, isActive }) {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
     try {
+      // Biometric gate — staff must prove identity before opening a session.
+      const bio = await requireBiometric("Confirm session start");
+      if (!bio.ok) {
+        Alert.alert("Biometric Required", bio.message);
+        setCreating(false);
+        return;
+      }
+
       // Get staff's current location as geofence center
       const loc = await getLocationWithMockCheck();
       if (!loc.success) {
@@ -108,28 +113,32 @@ export default function SessionScreen({ navigation, profile, isActive }) {
         setCreating(false);
         return;
       }
+      if (loc.isMocked) {
+        Alert.alert(
+          "Mock Location Detected",
+          "Disable any Fake-GPS app and turn off Mock Location in Developer Options before starting a session."
+        );
+        setCreating(false);
+        return;
+      }
 
       const otpCode = generateOTPCode();
       const otpExpires = new Date(Date.now() + 60 * 1000).toISOString();
 
-      const { data: session, error } = await supabase
-        .from("sessions")
-        .insert({
-          staff_id: profile.id,
-          class_name: className.trim(),
-          department: profile.department || null,
-          latitude: loc.latitude,
-          longitude: loc.longitude,
-          geofence_radius_m: 200,
-          otp_code: otpCode,
-          otp_expires_at: otpExpires,
-          grace_period_min: gracePeriod,
-          late_cutoff_min: gracePeriod + 15,
-        })
-        .select()
-        .single();
-
-      if (error) throw new Error(error.message);
+      const created = await createSession({
+        staff_id: profile.id,
+        class_name: className.trim(),
+        department: profile.department || null,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        geofence_radius_m: 200,
+        otp_code: otpCode,
+        otp_expires_at: otpExpires,
+        grace_period_min: gracePeriod,
+        late_cutoff_min: gracePeriod + 15,
+      });
+      if (!created.ok) throw new Error(created.message);
+      const session = created.session;
 
       setActiveSession(session);
       setCurrentOTP(otpCode);
@@ -175,27 +184,13 @@ export default function SessionScreen({ navigation, profile, isActive }) {
   // ── Realtime subscription for new punches ──
   const subscribeToAttendance = (sessionId) => {
     if (realtimeRef.current) {
-      supabase.removeChannel(realtimeRef.current);
+      realtimeRef.current.unsubscribe();
     }
 
-    const channel = supabase
-      .channel(`attendance-${sessionId}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "attendance",
-          filter: `session_id=eq.${sessionId}`,
-        },
-        async () => {
-          await loadPunchedStudents(sessionId);
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        }
-      )
-      .subscribe();
-
-    realtimeRef.current = channel;
+    realtimeRef.current = subscribeToSessionAttendance(sessionId, async () => {
+      await loadPunchedStudents(sessionId);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    });
   };
 
   // ── End Session ──
@@ -206,12 +201,18 @@ export default function SessionScreen({ navigation, profile, isActive }) {
         text: "End",
         style: "destructive",
         onPress: async () => {
+          // Biometric gate — closing the session early cuts off late arrivals.
+          // Same threat model as session creation: someone holding the unlocked
+          // phone could otherwise close it without staff consent.
+          const bio = await requireBiometric("Confirm session end");
+          if (!bio.ok) {
+            Alert.alert("Biometric Required", bio.message);
+            return;
+          }
           setEnding(true);
           try {
-            await supabase
-              .from("sessions")
-              .update({ is_active: false, closed_at: new Date().toISOString() })
-              .eq("id", activeSession.id);
+            const ended = await endSessionRpc(activeSession.id);
+            if (!ended.ok) throw new Error(ended.message);
 
             cleanupTimers();
             setActiveSession(null);

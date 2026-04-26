@@ -18,7 +18,13 @@ import {
 } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useTheme } from "../ThemeContext";
-import { supabase } from "../../lib/supabase";
+import {
+  listOdRequestsForStaff,
+  setOdRequestStatus,
+  upsertAttendanceManual,
+  findStudentsByRollNumbers,
+  bulkInsertOdRequests,
+} from "../../lib/data";
 
 export default function ODManageScreen({ navigation, profile, isActive }) {
   const { isDark } = useTheme();
@@ -43,14 +49,8 @@ export default function ODManageScreen({ navigation, profile, isActive }) {
   const loadRequests = async () => {
     if (!profile?.id) return;
     try {
-      const { data } = await supabase
-        .from("od_requests")
-        .select("*, profiles:student_id(name, roll_number), sessions:session_id(class_name)")
-        .eq("staff_id", profile.id)
-        .eq("status", filter)
-        .order("created_at", { ascending: false });
-
-      setRequests(data || []);
+      const result = await listOdRequestsForStaff(profile.id, filter);
+      setRequests(result.ok ? result.rows : []);
     } catch (err) {
       console.error("OD load error:", err);
     } finally {
@@ -59,34 +59,25 @@ export default function ODManageScreen({ navigation, profile, isActive }) {
     }
   };
 
-  const handleAction = async (requestId, action) => {
+  const handleAction = async (action) => {
+    // Read the selected request synchronously at the start of the handler so
+    // a concurrent loadRequests() refresh cannot turn `req` into undefined.
+    const req = selectedRequest;
+    if (!req) return;
+
     setProcessing(true);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
     try {
-      const { error } = await supabase
-        .from("od_requests")
-        .update({
-          status: action,
-          reviewed_at: new Date().toISOString(),
-        })
-        .eq("id", requestId);
+      const updateResult = await setOdRequestStatus(req.id, action);
+      if (!updateResult.ok) throw new Error(updateResult.message);
 
-      if (error) throw new Error(error.message);
-
-      // If approved and has session_id, update attendance
-      if (action === "approved") {
-        const req = requests.find((r) => r.id === requestId);
-        if (req?.session_id) {
-          await supabase
-            .from("attendance")
-            .upsert({
-              session_id: req.session_id,
-              student_id: req.student_id,
-              status: "present",
-              verification_method: "manual",
-            });
-        }
+      // If approved and has session_id, mark attendance present.
+      if (action === "approved" && req.session_id) {
+        await upsertAttendanceManual({
+          sessionId: req.session_id,
+          studentId: req.student_id,
+        });
       }
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -110,13 +101,10 @@ export default function ODManageScreen({ navigation, profile, isActive }) {
       const rolls = grantRolls.split(",").map((r) => r.trim()).filter(Boolean);
 
       // Look up student IDs by roll numbers
-      const { data: students } = await supabase
-        .from("profiles")
-        .select("id, roll_number")
-        .in("roll_number", rolls)
-        .eq("role", "student");
+      const lookupResult = await findStudentsByRollNumbers(rolls);
+      const students = lookupResult.ok ? lookupResult.students : [];
 
-      if (!students?.length) {
+      if (!students.length) {
         Alert.alert("Not Found", "No students found with those roll numbers.");
         setGranting(false);
         return;
@@ -129,8 +117,8 @@ export default function ODManageScreen({ navigation, profile, isActive }) {
         status: "pending",
       }));
 
-      const { error } = await supabase.from("od_requests").insert(inserts);
-      if (error) throw new Error(error.message);
+      const insertResult = await bulkInsertOdRequests(inserts);
+      if (!insertResult.ok) throw new Error(insertResult.message);
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert("Success", `OD granted to ${students.length} student(s). They need to submit proof.`);
@@ -289,7 +277,7 @@ export default function ODManageScreen({ navigation, profile, isActive }) {
                   <View style={styles.actionRow}>
                     <Pressable
                       style={[styles.rejectBtn, processing && { opacity: 0.5 }]}
-                      onPress={() => handleAction(selectedRequest.id, "rejected")}
+                      onPress={() => handleAction("rejected")}
                       disabled={processing}
                     >
                       <MaterialCommunityIcons name="close" size={18} color="#ef4444" />
@@ -297,7 +285,7 @@ export default function ODManageScreen({ navigation, profile, isActive }) {
                     </Pressable>
                     <Pressable
                       style={[styles.approveBtn, processing && { opacity: 0.5 }]}
-                      onPress={() => handleAction(selectedRequest.id, "approved")}
+                      onPress={() => handleAction("approved")}
                       disabled={processing}
                     >
                       {processing ? <ActivityIndicator color="#fff" size="small" /> : (

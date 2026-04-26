@@ -15,10 +15,16 @@ import {
 } from "react-native";
 import Animated, { FadeIn, FadeInDown } from "react-native-reanimated";
 import { useTheme } from "../ThemeContext";
-import { supabase } from "../../lib/supabase";
+import {
+  listActiveSessionsForStudents,
+  getSessionForOtpValidation,
+  existsAttendance,
+  recordPunch,
+} from "../../lib/data";
 import { getDeviceId } from "../../lib/deviceId";
 import { getLocationWithMockCheck, isWithinGeofence } from "../../lib/geofence";
 import { logoutUser } from "../../lib/auth";
+import { requireBiometric } from "../../lib/biometric";
 
 export default function StudentHomeScreen({ navigation, profile, isActive }) {
   const { isDark } = useTheme();
@@ -32,6 +38,10 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
   const [selectedSession, setSelectedSession] = useState(null);
   const [punchResult, setPunchResult] = useState(null);
   const otpRefs = useRef([]);
+  // Synchronous re-entry guard — useState is async, so a tap + auto-submit
+  // firing in the same microtask both see `punching === false`. The ref is
+  // updated synchronously and prevents the second concurrent call.
+  const punchInFlight = useRef(false);
 
   useEffect(() => {
     if (isActive) loadActiveSessions();
@@ -39,18 +49,14 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
 
   const loadActiveSessions = async () => {
     try {
-      const { data } = await supabase
-        .from("sessions")
-        .select("id, class_name, department, latitude, longitude, geofence_radius_m, grace_period_min, late_cutoff_min, started_at")
-        .eq("is_active", true)
-        .order("started_at", { ascending: false });
-
-      setSessions(data || []);
+      const result = await listActiveSessionsForStudents();
+      const data = result.ok ? result.sessions : [];
+      setSessions(data);
 
       // Auto-select if only one session or filter by department
-      if (data?.length === 1) {
+      if (data.length === 1) {
         setSelectedSession(data[0]);
-      } else if (profile?.department && data?.length > 0) {
+      } else if (profile?.department && data.length > 0) {
         const deptSession = data.find((s) => s.department === profile.department);
         if (deptSession) setSelectedSession(deptSession);
       }
@@ -87,11 +93,20 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
   };
 
   const handlePunch = async (otp) => {
+    // Synchronous re-entry guard. OTP auto-submits on the 4th digit AND the
+    // user can tap the "Punch In" button — both paths can fire in the same
+    // microtask. setState is async, so a useState flag would not block the
+    // second call. Use a ref.
+    if (punchInFlight.current) return;
+    punchInFlight.current = true;
+
     if (!selectedSession) {
+      punchInFlight.current = false;
       Alert.alert("No Session", "Please select an active session first.");
       return;
     }
     if (otp.length < 4) {
+      punchInFlight.current = false;
       Alert.alert("Incomplete", "Please enter the complete 4-digit OTP.");
       return;
     }
@@ -101,6 +116,13 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
     try {
+      // 0. Require fresh biometric — binds the punch to the actual person
+      // holding the phone, not just the device.
+      const bio = await requireBiometric("Confirm attendance with biometric");
+      if (!bio.ok) {
+        throw new Error(bio.message);
+      }
+
       // 1. Get current location + mock check
       const location = await getLocationWithMockCheck();
       if (!location.success) {
@@ -121,11 +143,9 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
       }
 
       // 3. Validate OTP
-      const { data: session } = await supabase
-        .from("sessions")
-        .select("otp_code, otp_expires_at, is_active, started_at, grace_period_min, late_cutoff_min")
-        .eq("id", selectedSession.id)
-        .single();
+      const sessionResult = await getSessionForOtpValidation(selectedSession.id);
+      if (!sessionResult.ok) throw new Error(sessionResult.message);
+      const session = sessionResult.session;
 
       if (!session?.is_active) throw new Error("Session has ended.");
       if (session.otp_code !== otp) throw new Error("Invalid OTP code.");
@@ -141,14 +161,9 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
       }
 
       // 5. Check duplicate punch
-      const { data: existing } = await supabase
-        .from("attendance")
-        .select("id")
-        .eq("session_id", selectedSession.id)
-        .eq("student_id", profile.id)
-        .limit(1);
-
-      if (existing?.length > 0) {
+      const dup = await existsAttendance(selectedSession.id, profile.id);
+      if (!dup.ok) throw new Error(dup.message || "Could not verify duplicate punch.");
+      if (dup.exists) {
         throw new Error("You have already punched in for this session.");
       }
 
@@ -165,7 +180,7 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
       }
 
       // 7. Insert attendance record
-      const { error: insertErr } = await supabase.from("attendance").insert({
+      const insertResult = await recordPunch({
         session_id: selectedSession.id,
         student_id: profile.id,
         latitude: location.latitude,
@@ -175,8 +190,7 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
         verification_method: "otp",
         is_mock_location: location.isMocked,
       });
-
-      if (insertErr) throw new Error(insertErr.message);
+      if (!insertResult.ok) throw new Error(insertResult.message);
 
       setPunchResult({ success: true, status });
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -185,6 +199,7 @@ export default function StudentHomeScreen({ navigation, profile, isActive }) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
     } finally {
       setPunching(false);
+      punchInFlight.current = false;
     }
   };
 
