@@ -9,6 +9,7 @@ import {
   View,
 } from "react-native";
 import { punchActionMobile } from "../api"; // returns {success,msg,time,location}
+import { requireBiometric } from "../lib/biometric";
 
 export default function PunchScreen({ route, navigation }) {
   const { pin, name } = route.params;
@@ -34,6 +35,12 @@ export default function PunchScreen({ route, navigation }) {
   // ✅ Punch handler
   const punch = async (type) => {
     try {
+      const bio = await requireBiometric(`Confirm punch ${type.toUpperCase()}`);
+      if (!bio.ok) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+        return Alert.alert("Biometric Required", bio.message);
+      }
+
       const { success, msg, time, location } = await punchActionMobile(pin, type);
 
       if (!success) {
