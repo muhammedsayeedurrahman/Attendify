@@ -1,25 +1,27 @@
 // 📡 api.js — Handles all API calls between Expo app and Node.js backend
+//
+// Configuration is read from env vars (see .env.example):
+//   EXPO_PUBLIC_API_URL          → production URL (required)
+//   EXPO_PUBLIC_API_URL_LOCAL    → local dev URL (optional, used when __DEV__)
+//
+// Override the dev-mode default by setting EXPO_PUBLIC_API_URL_LOCAL in .env.
 
-// ─────────────────────────────────────────────────────────────
-// 🔧 DEV MODE TOGGLE
-//    true  → uses your local machine IP (for testing)
-//    false → uses live Vercel server (for production)
-// ─────────────────────────────────────────────────────────────
-const DEV_MODE = false; // ← ONLY change this line
+const PRODUCTION_URL = process.env.EXPO_PUBLIC_API_URL;
+const LOCAL_URL = process.env.EXPO_PUBLIC_API_URL_LOCAL;
 
-// ⚠️ Replace with YOUR computer's local IP
-// On Windows: open CMD → type "ipconfig" → look for IPv4 Address
-// Must be on same WiFi as your phone
-const LOCAL_URL      = "http://192.168.29.155:5000";
-const PRODUCTION_URL = "https://attendancesystemmobile.vercel.app";
+if (!PRODUCTION_URL) {
+    throw new Error(
+        "EXPO_PUBLIC_API_URL is not set. Add it to your .env (see .env.example)."
+    );
+}
 
-const SERVER_URL = DEV_MODE ? LOCAL_URL : PRODUCTION_URL;
+const SERVER_URL = (typeof __DEV__ !== "undefined" && __DEV__ && LOCAL_URL)
+    ? LOCAL_URL
+    : PRODUCTION_URL;
 
 const BASE_URL = SERVER_URL.endsWith('/')
     ? SERVER_URL.slice(0, -1)
     : SERVER_URL;
-
-console.log(`🌐 API: ${DEV_MODE ? '🔧 LOCAL' : '🚀 PRODUCTION'} → ${BASE_URL}`);
 
 
 /* -------------------- Helper: Parse JSON Safely -------------------- */
@@ -33,23 +35,45 @@ async function handleResponse(res) {
         } catch (err) {
             console.error("⚠️ JSON parse failed:", err);
             if (text.includes('<html') || text.includes('<!doctype')) {
-                return { success: false, msg: "Server returned HTML error page" };
+                return { success: false, status_code: res.status, msg: "Server returned HTML error page" };
             }
-            return { success: false, msg: "Invalid JSON from server" };
+            return { success: false, status_code: res.status, msg: "Invalid JSON from server" };
         }
 
         if (!res.ok) {
+            // Map specific status codes to user-friendly messages so callers
+            // can branch on `status_code` AND still display `msg` directly.
+            let friendlyMsg = data.message || data.msg || `Server error (${res.status})`;
+            if (res.status === 429) {
+                const retry = data.retry_after_s ? ` Wait ${data.retry_after_s}s.` : "";
+                friendlyMsg = `Too soon — please slow down.${retry}`;
+            } else if (res.status === 423) {
+                friendlyMsg = data.message || "This account is locked to another device.";
+            } else if (res.status === 410) {
+                friendlyMsg = data.message || "This action has expired. Please refresh and try again.";
+            } else if (res.status === 401) {
+                friendlyMsg = "Session expired. Please log in again.";
+            }
+
             return {
                 success: false,
-                msg: data.message || data.msg || `Server error (${res.status})`,
+                status_code: res.status,
+                error: data.error || null,
+                msg: friendlyMsg,
             };
         }
 
-        return data;
+        return { ...data, success: data.success !== false, status_code: res.status };
     } catch (err) {
         console.error("❌ Response handler crashed:", err);
         return { success: false, msg: "Network or parsing error" };
     }
+}
+
+function authHeaders(token) {
+    return token
+        ? { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
+        : { "Content-Type": "application/json" };
 }
 
 /* -------------------- 🔐 Login via PIN -------------------- */
@@ -536,4 +560,133 @@ export async function getHolidays(companyId, year) {
 }
 
 export { BASE_URL };
+
+/* ============================================================================
+ * Anti-fraud endpoints — Phase 2/3.
+ * These call the Vercel server defined in [server/](server/). When the server
+ * doesn't yet have these routes deployed, callers receive a clear error.
+ * ============================================================================ */
+
+/* -------------------- S3: punch nonce -------------------- */
+export async function getPunchNonce(token) {
+    try {
+        const res = await fetch(`${BASE_URL}/punch/init`, {
+            method: "POST",
+            headers: authHeaders(token),
+        });
+        return await handleResponse(res);
+    } catch (err) {
+        return { success: false, msg: "Network error fetching nonce" };
+    }
+}
+
+/* -------------------- S3: signed punch commit -------------------- */
+export async function commitSignedPunch({ nonce, payload, signature, token }) {
+    try {
+        const res = await fetch(`${BASE_URL}/punch/commit`, {
+            method: "POST",
+            headers: authHeaders(token),
+            body: JSON.stringify({ nonce, payload, signature }),
+        });
+        return await handleResponse(res);
+    } catch (err) {
+        return { success: false, msg: "Network error committing punch" };
+    }
+}
+
+/* -------------------- S10: bind device -------------------- */
+export async function bindDevice({ device_id, push_token, app_version, os_version, token }) {
+    try {
+        const res = await fetch(`${BASE_URL}/auth/bind-device`, {
+            method: "POST",
+            headers: authHeaders(token),
+            body: JSON.stringify({ device_id, push_token, app_version, os_version }),
+        });
+        return await handleResponse(res);
+    } catch (err) {
+        return { success: false, msg: "Network error binding device" };
+    }
+}
+
+/* -------------------- S10: request re-bind -------------------- */
+export async function rebindDevice({ device_id, reason, token }) {
+    try {
+        const res = await fetch(`${BASE_URL}/auth/rebind-device`, {
+            method: "POST",
+            headers: authHeaders(token),
+            body: JSON.stringify({ device_id, reason }),
+        });
+        return await handleResponse(res);
+    } catch (err) {
+        return { success: false, msg: "Network error requesting re-bind" };
+    }
+}
+
+/* -------------------- S12: liveness verify -------------------- */
+export async function verifyLiveness({ video_uri, challenge_id, token }) {
+    try {
+        const formData = new FormData();
+        formData.append("challenge_id", challenge_id);
+        const filename = video_uri.split("/").pop();
+        formData.append("video", { uri: video_uri, name: filename, type: "video/mp4" });
+
+        const res = await fetch(`${BASE_URL}/liveness/verify`, {
+            method: "POST",
+            headers: token
+                ? { Authorization: `Bearer ${token}` }
+                : {},
+            body: formData,
+        });
+        return await handleResponse(res);
+    } catch (err) {
+        return { success: false, msg: "Network error verifying liveness" };
+    }
+}
+
+/* -------------------- S11: device attestation report -------------------- */
+export async function reportAttestation({ token_string, platform, token }) {
+    try {
+        const res = await fetch(`${BASE_URL}/security/attestation`, {
+            method: "POST",
+            headers: authHeaders(token),
+            body: JSON.stringify({ attestation_token: token_string, platform }),
+        });
+        return await handleResponse(res);
+    } catch (err) {
+        return { success: false, msg: "Network error reporting attestation" };
+    }
+}
+
+/* -------------------- S2: Vercel-routed data wrappers --------------------
+ * Wrappers for what the mobile app currently calls supabase.from(...) for.
+ * Once the Vercel server implements these routes, screens can be migrated
+ * one at a time by switching imports from 'lib/supabase' to these wrappers.
+ *
+ * Until the server endpoints exist, these will return success:false with a
+ * clear message — screens still call Supabase directly today, so app keeps
+ * working. Migration is tracked in plans/attendify-anti-fraud-hardening.md S2.
+ * ----------------------------------------------------------------------- */
+
+export async function listActiveSessions(token) {
+    try {
+        const res = await fetch(`${BASE_URL}/sessions/active`, {
+            headers: authHeaders(token),
+        });
+        return await handleResponse(res);
+    } catch {
+        return { success: false, msg: "Network error" };
+    }
+}
+
+export async function getStudentAttendance({ student_id, from, to, token }) {
+    try {
+        const url = new URL(`${BASE_URL}/students/${student_id}/attendance`);
+        if (from) url.searchParams.set("from", from);
+        if (to) url.searchParams.set("to", to);
+        const res = await fetch(url.toString(), { headers: authHeaders(token) });
+        return await handleResponse(res);
+    } catch {
+        return { success: false, msg: "Network error" };
+    }
+}
 
